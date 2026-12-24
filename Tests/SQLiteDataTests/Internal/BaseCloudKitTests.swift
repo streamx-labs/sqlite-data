@@ -55,8 +55,8 @@
         )
       )
       try await prepareDatabase(userDatabase)
-      let privateDatabase = MockCloudDatabase(databaseScope: .private)
-      let sharedDatabase = MockCloudDatabase(databaseScope: .shared)
+      let privateDatabase = MockCloudDatabase(databaseScope: .private, quota: quota)
+      let sharedDatabase = MockCloudDatabase(databaseScope: .shared, quota: quota)
       let container = MockCloudContainer(
         accountStatus: accountStatus,
         containerIdentifier: testContainerIdentifier,
@@ -148,6 +148,7 @@
 
         try! syncEngine.metadatabase.read { db in
           try #expect(UnsyncedRecordID.count().fetchOne(db) == 0)
+          try #expect(PendingRecordZoneChange.count().fetchOne(db) == 0)
         }
       } else {
         Issue.record("Tests must be run on iOS 17+, macOS 14+, tvOS 17+ and watchOS 10+.")

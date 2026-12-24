@@ -34,7 +34,7 @@
     let foreignKeysByTableName: [String: [ForeignKey]]
     package let syncEngines = LockIsolated<SyncEngines>(SyncEngines())
     package let defaultZone: CKRecordZone
-    let delegate: (any SyncEngineDelegate)?
+    package let delegate: (any SyncEngineDelegate)?
     let defaultSyncEngines:
       @Sendable (any DatabaseReader, SyncEngine)
         -> (private: any SyncEngineProtocol, shared: any SyncEngineProtocol)
@@ -48,6 +48,9 @@
     let sendFilter = LockIsolated<SendFilter?>(nextEngineSendFilter.value)
     /// StreamX fork: see `ZoneGuard`. Taken from `nextEngineZoneGuard` when the engine is created.
     let zoneGuard = LockIsolated<ZoneGuard?>(nextEngineZoneGuard.value)
+    /// StreamX fork: the databases found full, each with the saves it refused that wait in the
+    /// pending-changes table.
+    private let quotaRefusals = LockIsolated<[CKDatabase.Scope: Set<CKRecord.ID>]>([:])
     #if DEBUG && canImport(DeveloperToolsSupport)
       private let previewTimerTask = LockIsolated<Task<Void, Never>?>(nil)
     #endif
@@ -450,6 +453,10 @@
       // Released engines never balance the activity counts, so they would stay stuck above zero.
       fetchingChangesCount = 0
       sendingChangesCount = 0
+      // StreamX fork: the next start sends what a full database refused, and learns if it still is.
+      for scope in quotaRefusals.value.keys {
+        endQuotaExceeded(scope: scope)
+      }
       Task {
         await released.0?.cancelOperations()
         await released.1?.cancelOperations()
@@ -644,6 +651,12 @@
       }
       guard let privateSyncEngine, let sharedSyncEngine
       else { return }
+      // StreamX fork: what a full database refused is tried again.
+      if !quotaRefusals.value.isEmpty {
+        try await enqueueLocallyPendingChanges()
+        endQuotaExceededIfNothingIsLeft(syncEngine: privateSyncEngine)
+        endQuotaExceededIfNothingIsLeft(syncEngine: sharedSyncEngine)
+      }
       async let `private`: Void = privateSyncEngine.sendChanges(options)
       async let shared: Void = sharedSyncEngine.sendChanges(options)
       _ = try await (`private`, shared)
@@ -679,14 +692,7 @@
       previousRecordTypeByTableName: [String: RecordType],
       currentRecordTypeByTableName: [String: RecordType]
     ) async throws {
-      // StreamX fork: read and delete the saved changes in one write, so one saved between the read
-      // and the delete is not lost.
-      let saved = try await userDatabase.write { db in
-        let saved = try PendingRecordZoneChange.select(\.pendingRecordZoneChange).fetchAll(db)
-        try PendingRecordZoneChange.delete().execute(db)
-        return saved
-      }
-      enqueueLocallyPendingChanges(saved)
+      try await enqueueLocallyPendingChanges()
       try await userDatabase.write { db in
 
         let newTableNames = currentRecordTypeByTableName.keys.filter { tableName in
@@ -701,20 +707,58 @@
       }
     }
 
-    private func enqueueLocallyPendingChanges(
-      _ pendingRecordZoneChanges: [CKSyncEngine.PendingRecordZoneChange]
-    ) {
-      let changesByIsPrivate = Dictionary(grouping: pendingRecordZoneChanges) {
-        switch $0 {
-        case .deleteRecord(let recordID), .saveRecord(let recordID):
-          recordID.zoneID.ownerName == CKCurrentUserDefaultName
-        @unknown default:
-          false
+    /// StreamX fork: all in one write, so a change saved or a row deleted meanwhile comes before or
+    /// after the whole step. The save of a row deleted since is dropped: `CKSyncEngine` would send it
+    /// instead of the deletion.
+    private func enqueueLocallyPendingChanges() async throws {
+      try await userDatabase.write { db in
+        var pendingRecordZoneChanges =
+          try PendingRecordZoneChange
+          .select(\.pendingRecordZoneChange)
+          .fetchAll(db)
+        let queuedDeletions = syncEngines.withValue {
+          Set(
+            (($0.private?.state.pendingRecordZoneChanges ?? [])
+              + ($0.shared?.state.pendingRecordZoneChanges ?? []))
+              .compactMap { change -> CKRecord.ID? in
+                guard case .deleteRecord(let recordID) = change
+                else { return nil }
+                return recordID
+              }
+          )
         }
-      }
-      syncEngines.withValue {
-        $0.private?.state.add(pendingRecordZoneChanges: changesByIsPrivate[true] ?? [])
-        $0.shared?.state.add(pendingRecordZoneChanges: changesByIsPrivate[false] ?? [])
+        try pendingRecordZoneChanges.removeAll { change in
+          guard
+            case .saveRecord(let recordID) = change,
+            queuedDeletions.contains(recordID),
+            let recordPrimaryKey = recordID.recordPrimaryKey,
+            let table = recordID.tableName.flatMap({ tablesByName[$0] })
+          else { return false }
+          func isMissing<T>(_: some SynchronizableTable<T>) throws -> Bool {
+            try T
+              .unscoped
+              .where { #sql("\($0.primaryKey) = \(bind: recordPrimaryKey)") }
+              .fetchCount(db) == 0
+          }
+          return try isMissing(table)
+        }
+        let changesByIsPrivate = Dictionary(grouping: pendingRecordZoneChanges) {
+          switch $0 {
+          case .deleteRecord(let recordID), .saveRecord(let recordID):
+            recordID.zoneID.ownerName == CKCurrentUserDefaultName
+          @unknown default:
+            false
+          }
+        }
+        let isRunning = syncEngines.withValue {
+          $0.private?.state.add(pendingRecordZoneChanges: changesByIsPrivate[true] ?? [])
+          $0.shared?.state.add(pendingRecordZoneChanges: changesByIsPrivate[false] ?? [])
+          return $0.isRunning
+        }
+        guard isRunning
+        else { return }
+        try PendingRecordZoneChange.delete().execute(db)
+        quotaRefusals.withValue { $0 = $0.mapValues { _ in [] } }
       }
     }
 
@@ -1097,6 +1141,11 @@
           failedRecordSaves: failedRecordSaves,
           deletedRecordIDs: deletedRecordIDs,
           failedRecordDeletes: failedRecordDeletes,
+          syncEngine: syncEngine
+        )
+        await handleQuota(
+          savedRecords: savedRecords,
+          failedRecordSaves: failedRecordSaves,
           syncEngine: syncEngine
         )
 
@@ -1988,6 +2037,85 @@
       if enqueuedUnsyncedRecordID {
         await handleFetchedRecordZoneChanges(syncEngine: syncEngine)
       }
+    }
+
+    /// StreamX fork, after pointfreeco/sqlite-data#335: `CKSyncEngine` forgets a save refused because
+    /// the database is full. It waits in the pending-changes table until the next start or
+    /// `sendChanges`, or until a refused save goes through. Any other save going through proves
+    /// nothing: at the limit, an edit still fits where the refused saves don't, and they would be sent
+    /// again after each one.
+    private func handleQuota(
+      savedRecords: [CKRecord],
+      failedRecordSaves: [(record: CKRecord, error: CKError)],
+      syncEngine: any SyncEngineProtocol
+    ) async {
+      let refusedRecordIDs = Set(
+        failedRecordSaves.filter { $0.error.code == .quotaExceeded }.map(\.record.recordID)
+      )
+      guard refusedRecordIDs.isEmpty
+      else {
+        await holdRefusedSaves(refusedRecordIDs, syncEngine: syncEngine)
+        return
+      }
+      guard
+        isCurrent(syncEngine),
+        let waiting = quotaRefusals.value[syncEngine.database.databaseScope]
+      else { return }
+      let savedRecordIDs = Set(savedRecords.map(\.recordID))
+      if !waiting.isDisjoint(with: savedRecordIDs) {
+        await withErrorReporting(.sqliteDataCloudKitFailure) {
+          try await enqueueLocallyPendingChanges()
+        }
+      }
+      endQuotaExceededIfNothingIsLeft(savedRecordIDs: savedRecordIDs, syncEngine: syncEngine)
+    }
+
+    private func holdRefusedSaves(
+      _ recordIDs: Set<CKRecord.ID>,
+      syncEngine: any SyncEngineProtocol
+    ) async {
+      let scope = syncEngine.database.databaseScope
+      // A stopped engine's last answer is kept for the next start, and nobody is told.
+      let isFirst =
+        isCurrent(syncEngine)
+        && quotaRefusals.withValue {
+          defer { $0[scope] = $0[scope] ?? [] }
+          return $0[scope] == nil
+        }
+      await withErrorReporting(.sqliteDataCloudKitFailure) {
+        try await userDatabase.write { db in
+          let newRecordIDs = recordIDs.subtracting(quotaRefusals.value[scope] ?? [])
+          try PendingRecordZoneChange
+            .insert { newRecordIDs.map { PendingRecordZoneChange(.saveRecord($0)) } }
+            .execute(db)
+          quotaRefusals.withValue { $0[scope]?.formUnion(newRecordIDs) }
+        }
+      }
+      if isFirst, quotaRefusals.value[scope] != nil {
+        delegate?.syncEngine(self, quotaExceeded: true, scope: scope)
+      }
+    }
+
+    private func endQuotaExceededIfNothingIsLeft(
+      savedRecordIDs: Set<CKRecord.ID> = [],
+      syncEngine: any SyncEngineProtocol
+    ) {
+      let scope = syncEngine.database.databaseScope
+      guard
+        quotaRefusals.value[scope]?.isEmpty == true,
+        !syncEngine.state.pendingRecordZoneChanges.contains(where: { change in
+          guard case .saveRecord(let recordID) = change
+          else { return false }
+          return !savedRecordIDs.contains(recordID)
+        })
+      else { return }
+      endQuotaExceeded(scope: scope)
+    }
+
+    private func endQuotaExceeded(scope: CKDatabase.Scope) {
+      guard quotaRefusals.withValue({ $0.removeValue(forKey: scope) }) != nil
+      else { return }
+      delegate?.syncEngine(self, quotaExceeded: false, scope: scope)
     }
 
     private func cacheShare(_ share: CKShare) async throws {
