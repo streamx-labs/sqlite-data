@@ -20,6 +20,7 @@ import SQLiteData
   @Column(primaryKey: true)
   var remindersListID: RemindersList.ID
   var coverImage: Data?
+  var coverImageChangedAt: Date?
   var id: RemindersList.ID { remindersListID }
 }
 @Table struct RemindersListPrivate: Equatable, Identifiable {
@@ -113,7 +114,8 @@ func database(
       CREATE TABLE "remindersListAssets" (
         "remindersListID" INTEGER NOT NULL PRIMARY KEY
           REFERENCES "remindersLists"("id") ON DELETE CASCADE,
-        "coverImage" BLOB NOT NULL
+        "coverImage" BLOB NOT NULL,
+        "coverImageChangedAt" TEXT
       ) STRICT
       """
     )

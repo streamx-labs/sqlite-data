@@ -49,7 +49,8 @@
                 CREATE TABLE "remindersListAssets" (
                   "remindersListID" INTEGER NOT NULL PRIMARY KEY
                     REFERENCES "remindersLists"("id") ON DELETE CASCADE,
-                  "coverImage" BLOB NOT NULL
+                  "coverImage" BLOB NOT NULL,
+                  "coverImageChangedAt" TEXT
                 ) STRICT
                 """,
               tableInfo: [
@@ -61,6 +62,13 @@
                   type: "BLOB"
                 ),
                 [1]: TableInfo(
+                  defaultValue: nil,
+                  isPrimaryKey: false,
+                  name: "coverImageChangedAt",
+                  isNotNull: false,
+                  type: "TEXT"
+                ),
+                [2]: TableInfo(
                   defaultValue: nil,
                   isPrimaryKey: true,
                   name: "remindersListID",

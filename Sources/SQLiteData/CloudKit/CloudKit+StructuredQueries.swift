@@ -286,11 +286,19 @@
     func update<T: PrimaryKeyedTable>(
       with other: CKRecord,
       row: T,
+      userModificationTime: Int64,
       columnNames: inout [String],
-      parentForeignKey: ForeignKey?
+      parentForeignKey: ForeignKey?,
+      datedColumns: [String: String] = [:],
+      isSaveWaiting: () -> Bool = { true }
     ) {
       typealias EquatableCKRecordValueProtocol = CKRecordValueProtocol & Equatable
 
+      let serverFields = datedColumns.map { ServerField(self, key: $0.key, dateKey: $0.value) }
+      var rowDates: [String: Date] = [:]
+      var modifiedDateKeys: Set<String> = []
+      // An edit made while no engine existed never moved the row's time: nothing says it is older.
+      let isEditTimed = userModificationTime > other.userModificationTime || isSaveWaiting()
       self.userModificationTime = other.userModificationTime
       for column in T.TableColumns.writableColumns {
         func open<Root, Value>(_ column: some WritableTableColumnExpression<Root, Value>) {
@@ -332,14 +340,76 @@
               return false
             }
           }
-          if didSet || isRowValueModified {
+          if datedColumns.values.contains(key) {
+            if isRowValueModified { modifiedDateKeys.insert(key) }
+            if case .date(let date) = Value(queryOutput: row[keyPath: keyPath]).queryBinding {
+              rowDates[key] = date
+            }
+          }
+          if didSet {
             columnNames.removeAll(where: { $0 == key })
-            if didSet, let parentForeignKey, key == parentForeignKey.from {
+            if let parentForeignKey, key == parentForeignKey.from {
               self.parent = other.parent
+            }
+          } else if isRowValueModified {
+            // StreamX fork, as pointfreeco/sqlite-data#581: an edit that waited does not replace a
+            // newer one.
+            let hasServerValueChanged = encryptedValues[at: key] > other.encryptedValues[at: key]
+            let isRowValueNewer = userModificationTime >= encryptedValues[at: key]
+            if !hasServerValueChanged || isRowValueNewer || !isEditTimed {
+              columnNames.removeAll(where: { $0 == key })
             }
           }
         }
         open(column)
+      }
+      for field in serverFields {
+        let knownDateTime = other.encryptedValues[at: field.dateKey]
+        if field.asset != nil, let serverDate = field.date,
+          let rowDate = rowDates[field.dateKey], rowDate > serverDate
+        {
+          // Files are stamped again with every upload, and their dates can be written late.
+          columnNames.removeAll(where: { $0 == field.key || $0 == field.dateKey })
+        } else if columnNames.contains(field.dateKey) {
+          guard field.dateTime > knownDateTime
+          else { continue }
+          if !columnNames.contains(field.key) { columnNames.append(field.key) }
+          field.restore(in: self)
+        } else if modifiedDateKeys.contains(field.dateKey) || knownDateTime > field.dateTime {
+          // A value set without its date (by an app that doesn't know the date) is a later change.
+          let isSetWithoutDate = field.asset == nil && field.time > field.dateTime
+          guard !isSetWithoutDate || field.time <= userModificationTime
+          else { continue }
+          columnNames.removeAll(where: { $0 == field.key })
+        }
+      }
+    }
+
+    /// StreamX fork: what the server's record held of a dated column, before the merge.
+    private struct ServerField {
+      let key: String
+      let dateKey: String
+      let value: (any CKRecordValueProtocol)?
+      let asset: CKAsset?
+      let hash: Data?
+      let time: Int64
+      let date: Date?
+      let dateTime: Int64
+
+      init(_ record: CKRecord, key: String, dateKey: String) {
+        self.key = key
+        self.dateKey = dateKey
+        asset = record[key] as? CKAsset
+        value = asset == nil ? record.encryptedValues[key] : nil
+        hash = record.encryptedValues[hash: key]
+        time = record.encryptedValues[at: key]
+        date = record.encryptedValues[dateKey] as? Date
+        dateTime = record.encryptedValues[at: dateKey]
+      }
+
+      func restore(in record: CKRecord) {
+        if let asset { record[key] = asset } else { record.encryptedValues[key] = value }
+        record.encryptedValues[hash: key] = hash
       }
     }
 
