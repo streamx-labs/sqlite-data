@@ -443,7 +443,7 @@
           │   dueDate: nil,       │
           │   isCompleted: false, │
           │   priority: nil,      │
-          │   title: "Get milk",  │
+          │   title: "Buy milk",  │
           │   remindersListID: 1  │
           │ )                     │
           └───────────────────────┘
@@ -468,7 +468,7 @@
                   priority🗓️: 0,
                   remindersListID: 1,
                   remindersListID🗓️: 0,
-                  title: "Get milk",
+                  title: "Buy milk",
                   title🗓️: 60,
                   🗓️: 60
                 ),
@@ -492,6 +492,90 @@
           )
           """
         }
+      }
+
+      /// Its time is earlier than the one the field already has, which no other device changed.
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func clientEditsWithItsClockSetBack() async throws {
+        try await withDependencies {
+          $0.currentTime.now += 60
+        } operation: {
+          try await userDatabase.userWrite { db in
+            try db.seed {
+              RemindersList(id: 1, title: "")
+              Reminder(id: 1, title: "", remindersListID: 1)
+            }
+          }
+          try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        }
+
+        try await withDependencies {
+          $0.currentTime.now += 30
+        } operation: {
+          try await userDatabase.userWrite { db in
+            try Reminder.find(1).update { $0.title = "Get milk" }.execute(db)
+          }
+        }
+        try await withDependencies {
+          $0.currentTime.now += 90
+        } operation: {
+          let record = try syncEngine.private.database.record(for: Reminder.recordID(for: 1))
+          record.setValue(true, forKey: "isCompleted", at: now)
+          try await syncEngine.modifyRecords(scope: .private, saving: [record]).notify()
+        }
+
+        try await userDatabase.database.read { db in
+          let reminder = try #require(try Reminder.find(1).fetchOne(db))
+          #expect(reminder.title == "Get milk")
+          #expect(reminder.isCompleted)
+        }
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+      }
+
+      /// Each keeps its own field, whichever edit is newer.
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test func serverEditsAnotherFieldAfterClientButProcessedBeforeClient() async throws {
+        try await userDatabase.userWrite { db in
+          try db.seed {
+            RemindersList(id: 1, title: "")
+            Reminder(id: 1, title: "", remindersListID: 1)
+          }
+        }
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+
+        try await withDependencies {
+          $0.currentTime.now += 30
+        } operation: {
+          try await userDatabase.userWrite { db in
+            try Reminder.find(1).update { $0.title = "Get milk" }.execute(db)
+          }
+          try await withDependencies {
+            $0.currentTime.now += 30
+          } operation: {
+            let record = try syncEngine.private.database.record(for: Reminder.recordID(for: 1))
+            record.setValue(true, forKey: "isCompleted", at: now)
+            try await syncEngine.modifyRecords(scope: .private, saving: [record]).notify()
+            try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+          }
+        }
+
+        assertQuery(Reminder.all, database: userDatabase.database) {
+          """
+          ┌──────────────────────┐
+          │ Reminder(            │
+          │   id: 1,             │
+          │   dueDate: nil,      │
+          │   isCompleted: true, │
+          │   priority: nil,     │
+          │   title: "Get milk", │
+          │   remindersListID: 1 │
+          │ )                    │
+          └──────────────────────┘
+          """
+        }
+        let record = try syncEngine.private.database.record(for: Reminder.recordID(for: 1))
+        #expect(record.encryptedValues["title"] == "Get milk")
+        #expect(record.encryptedValues["isCompleted"] == true)
       }
 
       @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)

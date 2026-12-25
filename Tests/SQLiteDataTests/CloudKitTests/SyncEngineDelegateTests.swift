@@ -533,7 +533,6 @@
           .execute(db)
         }
         try await syncEngine.processPendingRecordZoneChanges(scope: .private)
-        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
         assertInlineSnapshot(of: container, as: .customDump) {
           """
           MockCloudContainer(
@@ -596,7 +595,14 @@
       var scope: CKDatabase.Scope
     }
     let state = LockIsolated([State]())
+    let stopsWhenFull: Bool
+    init(stopsWhenFull: Bool = false) {
+      self.stopsWhenFull = stopsWhenFull
+    }
     func syncEngine(_ syncEngine: SyncEngine, quotaExceeded: Bool, scope: CKDatabase.Scope) {
+      if quotaExceeded, stopsWhenFull {
+        syncEngine.stop()
+      }
       state.withValue { $0.append(State(quotaExceeded: quotaExceeded, scope: scope)) }
     }
   }
