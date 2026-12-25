@@ -48,6 +48,8 @@
     let sendFilter = LockIsolated<SendFilter?>(nextEngineSendFilter.value)
     /// StreamX fork: see `ZoneGuard`. Taken from `nextEngineZoneGuard` when the engine is created.
     let zoneGuard = LockIsolated<ZoneGuard?>(nextEngineZoneGuard.value)
+    /// StreamX fork: see `setNextEngineDatedColumns`.
+    let datedColumns = LockIsolated(nextEngineDatedColumns.value)
     /// StreamX fork: what each database refused because it is full.
     private let quotas = LockIsolated<[CKDatabase.Scope: Quota]>([:])
     #if DEBUG && canImport(DeveloperToolsSupport)
@@ -732,7 +734,7 @@
     /// StreamX fork: in one write, so an edit made meanwhile comes before or after the whole step. The
     /// save of a row deleted since is dropped: `CKSyncEngine` would send it instead of the deletion.
     private func enqueueLocallyPendingChanges(db: Database) throws {
-      var changes = try PendingRecordZoneChange.select(\.pendingRecordZoneChange).fetchAll(db)
+      var changes = try locallyPendingChanges(db: db)
       let queued = syncEngines.withValue {
         ($0.private?.state.pendingRecordZoneChanges ?? [])
           + ($0.shared?.state.pendingRecordZoneChanges ?? [])
@@ -774,6 +776,23 @@
       guard isRunning
       else { return }
       try PendingRecordZoneChange.delete().execute(db)
+    }
+
+    /// StreamX fork: one that can't be read is left out, so it doesn't hold back the others.
+    private func locallyPendingChanges(
+      db: Database
+    ) throws -> [CKSyncEngine.PendingRecordZoneChange] {
+      if let changes = try? PendingRecordZoneChange.select(\.pendingRecordZoneChange).fetchAll(db) {
+        return changes
+      }
+      return try PendingRecordZoneChange.select(\.rowid).fetchAll(db).compactMap { rowid in
+        withErrorReporting(.sqliteDataCloudKitFailure) {
+          try PendingRecordZoneChange
+            .where { $0.rowid.eq(rowid) }
+            .select(\.pendingRecordZoneChange)
+            .fetchOne(db)
+        } ?? nil
+      }
     }
 
     private func enqueueUnknownRecordsForCloudKit() async throws {
@@ -2108,6 +2127,12 @@
       isCurrent(syncEngine) ? quotas.value[syncEngine.database.databaseScope] ?? Quota() : Quota()
     }
 
+    func isSaveRefused(_ recordID: CKRecord.ID) -> Bool {
+      quotas.withValue { quotas in
+        quotas.values.contains { $0.waiting.contains(recordID) || $0.retried.contains(recordID) }
+      }
+    }
+
     private func updateQuota(
       of syncEngine: any SyncEngineProtocol,
       _ update: @Sendable (inout Quota) -> Void
@@ -2244,7 +2269,9 @@
               columnNames: &columnNames,
               parentForeignKey: foreignKeysByTableName[T.tableName]?.count == 1
                 ? foreignKeysByTableName[T.tableName]?.first
-                : nil
+                : nil,
+              datedColumns: datedColumns.value[T.tableName] ?? [:],
+              isSaveWaiting: { isSaveWaiting(serverRecord.recordID) }
             )
           }
 

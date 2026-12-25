@@ -42,6 +42,27 @@
 
       @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
       @Test(.taskLocal($quota, 0), .taskLocal($syncEngineDelegate, QuotaExceededDelegate()))
+      func aWaitingChangeThatCannotBeReadDoesNotHoldBackTheOthers() async throws {
+        try await seed(1)
+        try await syncEngine.processPendingRecordZoneChanges(scope: .private)
+        try await syncEngine.metadatabase.write {
+          try $0.execute(
+            sql: """
+              INSERT INTO "sqlitedata_icloud_pendingRecordZoneChanges" ("pendingRecordZoneChange")
+              VALUES (x'00')
+              """
+          )
+        }
+
+        setQuota(1)
+        await withKnownIssue { try await syncEngine.sendChanges() }
+
+        #expect(title(1) == "List 1")
+        try #expect(waitingChanges().isEmpty)
+      }
+
+      @available(iOS 17, macOS 14, tvOS 17, watchOS 10, *)
+      @Test(.taskLocal($quota, 0), .taskLocal($syncEngineDelegate, QuotaExceededDelegate()))
       func aRefusedSaveGoingThroughSendsTheOthers() async throws {
         try await seed(1, 2)
         try await syncEngine.processPendingRecordZoneChanges(scope: .private)

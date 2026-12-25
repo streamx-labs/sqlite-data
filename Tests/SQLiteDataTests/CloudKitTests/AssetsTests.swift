@@ -320,12 +320,13 @@
         }
         assertQuery(RemindersListAsset.all, database: userDatabase.database) {
           """
-          ┌─────────────────────────────┐
-          │ RemindersListAsset(         │
-          │   remindersListID: 1,       │
-          │   coverImage: Data(5 bytes) │
-          │ )                           │
-          └─────────────────────────────┘
+          ┌──────────────────────────────┐
+          │ RemindersListAsset(          │
+          │   remindersListID: 1,        │
+          │   coverImage: Data(5 bytes), │
+          │   coverImageChangedAt: nil   │
+          │ )                            │
+          └──────────────────────────────┘
           """
         }
 
